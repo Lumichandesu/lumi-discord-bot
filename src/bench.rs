@@ -29,8 +29,17 @@ pub fn report(name: &str, d: Duration) {
 
 /// Peak resident memory of this process so far, from `/proc/self/status` (Linux only).
 pub fn peak_rss_kb() -> Option<u64> {
+    proc_status_kb("VmHWM:")
+}
+
+/// Resident memory of this process now (Linux only).
+pub fn rss_kb() -> Option<u64> {
+    proc_status_kb("VmRSS:")
+}
+
+fn proc_status_kb(key: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
+    status.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A `yt-dlp --dump-single-json` answer for one YouTube video, at its real size: most of it is
@@ -111,6 +120,63 @@ mod tests {
         }));
     }
 
+    /// Memory after a burst of lookups' work spread over the bot's threads: two async workers like
+    /// `main`, plus tokio's blocking pool for the database. Run it alone, as its own process.
+    #[test]
+    #[ignore]
+    fn bench_runtime_memory() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let before = rss_kb().unwrap_or(0);
+        let full = std::sync::Arc::new(ytdlp_full_json());
+        let line = std::sync::Arc::new(worker_reply_line());
+        let started = Instant::now();
+        rt.block_on(async {
+            let conn = std::sync::Arc::new(std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+            crate::stats::init(&conn.lock().unwrap()).unwrap();
+            let mut tasks = Vec::new();
+            for task in 0..64 {
+                let (full, line, conn) = (full.clone(), line.clone(), conn.clone());
+                tasks.push(tokio::spawn(async move {
+                    let mut kept = Vec::new();
+                    for i in 0..200u32 {
+                        let track = if i.is_multiple_of(4) {
+                            resolver::parse_ytdlp_json(&full, "x").unwrap()
+                        } else {
+                            crate::worker::bench_reply_to_track(&line)
+                        };
+                        let play = crate::stats::Play {
+                            guild_id: task.to_string(),
+                            user_id: i.to_string(),
+                            title: track.title.clone(),
+                            artist: track.author.clone(),
+                            duration: track.duration,
+                        };
+                        let conn = conn.clone();
+                        tokio::task::spawn_blocking(move || crate::stats::insert(&conn.lock().unwrap(), &play, "Pop").unwrap())
+                            .await
+                            .unwrap();
+                        let _ = crate::embed::now_playing(&track, false, crate::queue::RepeatMode::Off, None);
+                        // A queue's worth of tracks stays alive, the rest is dropped.
+                        kept.push(track);
+                        if kept.len() > 20 {
+                            kept.remove(0);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap();
+            }
+        });
+        let after = rss_kb().unwrap_or(0);
+        println!(
+            "BENCH runtime burst: {:.2}s, RSS before {before} KB, after {after} KB, peak {} KB",
+            started.elapsed().as_secs_f32(),
+            peak_rss_kb().unwrap_or(0)
+        );
+    }
+
     #[test]
     #[ignore]
     fn bench_queue_and_texts() {
@@ -129,3 +195,4 @@ mod tests {
         }));
     }
 }
+
