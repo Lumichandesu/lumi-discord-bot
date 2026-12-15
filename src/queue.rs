@@ -255,4 +255,37 @@ mod tests {
         assert_eq!(q.remove(1), Ok(30));
         assert_eq!(q.remove(1), Err("The queue is currently empty.".into()));
     }
+
+    #[test]
+    fn advance_track_repeat_with_nothing_current_takes_the_next() {
+        let mut q = queue(None, &[4, 5], RepeatMode::Track);
+        assert_eq!(q.advance(), Some(&4));
+        assert_eq!(q.advance(), Some(&4));
+        assert_eq!(q.upcoming, [5]);
+    }
+
+    #[test]
+    fn advance_queue_repeat_when_idle_stays_idle() {
+        let mut q: Queue<u32> = queue(None, &[], RepeatMode::Queue);
+        assert_eq!(q.advance(), None);
+        assert!(q.is_idle());
+    }
+
+    #[test]
+    fn remove_handles_extreme_positions() {
+        let mut q = queue(Some(0), &[1, 2, 3], RepeatMode::Off);
+        assert_eq!(q.remove(i64::MAX), Err(format!("Track index {} not found.", i64::MAX)));
+        assert_eq!(q.remove(i64::MIN), Err(format!("Track index {} not found.", i64::MIN)));
+        assert_eq!(q.remove(3), Ok(3));
+        assert_eq!(q.upcoming, [1, 2]);
+        assert_eq!(q.current, Some(0));
+    }
+
+    #[test]
+    fn enqueue_after_the_queue_ran_out_starts_again() {
+        let mut q = queue(Some(1), &[], RepeatMode::Off);
+        assert_eq!(q.advance(), None);
+        assert!(q.enqueue(2), "an idle queue starts the new track");
+        assert_eq!(q.current, Some(2));
+    }
 }

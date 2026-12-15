@@ -488,4 +488,49 @@ mod tests {
         assert_eq!(parse_seek("90"), Some(90));
         assert_eq!(parse_seek(""), None);
     }
+
+    fn player_with(current: Option<&str>, upcoming: usize) -> GuildPlayer {
+        let track = |title: String| crate::resolver::Track {
+            url: format!("https://example.com/{title}"),
+            title,
+            author: String::new(),
+            duration: 75,
+            thumbnail: None,
+            stream_url: String::new(),
+            protocol: None,
+            http_headers: Vec::new(),
+            filesize: None,
+            resolved_at: std::time::Instant::now(),
+            platform: "YOUTUBE",
+            requester: None,
+        };
+        let mut p = GuildPlayer::default();
+        p.queue.current = current.map(|t| track(t.to_string()));
+        p.queue.upcoming = (1..=upcoming).map(|i| track(format!("song{i}"))).collect();
+        p
+    }
+
+    #[test]
+    fn queue_text_numbers_from_one_and_counts_the_rest() {
+        assert_eq!(queue_description(&player_with(None, 0)), None);
+        let desc = queue_description(&player_with(Some("now"), 12)).unwrap();
+        assert!(desc.starts_with("**Now Playing:**\n▶️ [now](https://example.com/now) (`1:15`)"));
+        assert!(desc.contains("**Up Next (12 tracks):**\n`1.` [song1]"));
+        assert!(desc.contains("`10.` [song10]"));
+        assert!(!desc.contains("song11"));
+        assert!(desc.ends_with("*...and 2 more*"));
+
+        let text = queue_button_text(&player_with(Some("now"), 9));
+        assert!(text.starts_with("📜 **Queue List (9 tracks):**\n`1.` song1 (`1:15`)"));
+        assert!(text.ends_with("*...and 1 more*"));
+        assert_eq!(queue_button_text(&player_with(Some("now"), 0)), "📜 **Queue List (0 tracks):**\nNo upcoming tracks.");
+    }
+
+    #[test]
+    fn queue_text_stays_within_the_embed_limit() {
+        let mut p = player_with(Some(&"ก".repeat(3000)), 3);
+        p.queue.upcoming[0].title = "😀".repeat(3000);
+        let desc = queue_description(&p).unwrap();
+        assert_eq!(desc.chars().count(), 4096);
+    }
 }
