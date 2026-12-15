@@ -255,6 +255,11 @@ impl Stats {
         }
         let conn = Connection::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
         init(&conn).map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
+        // Fold the write-ahead log into the database and empty it. A log left by a killed process,
+        // or by building an index on an existing history, is otherwise read in full on every open.
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(())) {
+            tracing::warn!("could not checkpoint {}: {e}", path.display());
+        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)), http, genre_cache: Mutex::new(HashMap::new()) })
     }
 
@@ -596,6 +601,33 @@ mod tests {
             let p = plan(&conn, sql, ["g", "u"]);
             assert!(p.contains("idx_guild_user (guild_id=? AND user_id=?)"), "{p}");
         }
+    }
+
+    #[test]
+    fn open_folds_a_leftover_log() {
+        let dir = std::env::temp_dir().join(format!("lumi-stats-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("data").join("stats.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let wal = dir.join("data").join("stats.sqlite-wal");
+        {
+            // A history from the old bot, left by a process that never closed the database.
+            let conn = Connection::open(&path).unwrap();
+            init(&conn).unwrap();
+            conn.execute_batch("DROP INDEX idx_guild_title").unwrap();
+            for i in 0..200 {
+                play(&conn, "g", "u", &format!("Song {i}"), "A", "Rock");
+            }
+            std::mem::forget(conn);
+        }
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let stats = Stats::open(&path, reqwest::Client::new()).unwrap();
+        assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0, "the log was not emptied");
+        let conn = stats.conn.lock().unwrap();
+        assert_eq!(leaderboard(&conn, "g", 10).unwrap().len(), 10);
+        drop(conn);
+        drop(stats);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A year of history in a busy server: 200,000 plays in 20 servers (half of them in one),
