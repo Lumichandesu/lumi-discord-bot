@@ -299,10 +299,12 @@ impl Handler {
             },
             "btn_loop" => {
                 let mode = bot.with_player(guild, |p| p.queue.cycle_repeat()).unwrap_or_default();
+                bot.queue_changed(guild);
                 refreshed().unwrap_or_else(|| ephemeral(format!("🔁 Loop mode: `{}`", mode.as_str().to_uppercase())))
             }
             "btn_shuffle" => {
                 let n = bot.with_player(guild, |p| p.queue.shuffle(&mut fastrand::Rng::new())).unwrap_or(0);
+                bot.queue_changed(guild);
                 ephemeral(if n > 0 { format!("🔀 Shuffled **{n}** tracks.") } else { "❌ Queue is empty.".into() })
             }
             "btn_stop" => {
