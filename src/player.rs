@@ -21,6 +21,8 @@ use crate::stats::{Play, Stats};
 
 /// Leave after this long with nothing playing and nothing queued.
 const IDLE_LEAVE: Duration = Duration::from_secs(180);
+/// Leave this long after the last listener left the bot's voice channel.
+const EMPTY_LEAVE: Duration = Duration::from_secs(30);
 /// Stream URLs older than this are resolved again before playing. Googlevideo URLs last about
 /// 6 h, SoundCloud HLS URLs much less.
 const STREAM_MAX_AGE: Duration = Duration::from_secs(30 * 60);
@@ -85,6 +87,8 @@ pub struct Bot {
     join_locks: Mutex<HashMap<GuildId, Arc<tokio::sync::Mutex<()>>>>,
     /// Play commands still running, per guild.
     in_flight: Mutex<HashMap<GuildId, Flight>>,
+    /// Pending leaves of voice channels that no listener is left in, per guild.
+    empty_leave: Mutex<HashMap<GuildId, JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ impl Bot {
             players: Mutex::new(HashMap::new()),
             join_locks: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            empty_leave: Mutex::new(HashMap::new()),
         }
     }
 
@@ -485,6 +490,43 @@ impl Bot {
         }
     }
 
+    /// Called on voice updates in a guild with a player. `empty` says whether the bot's voice
+    /// channel has no listeners now; `still_empty` checks again when `EMPTY_LEAVE` is over.
+    /// A listener coming back cancels the pending leave, so the channel must stay empty for the
+    /// whole delay. More updates while it is empty keep the first deadline.
+    pub fn listeners_changed(
+        self: &Arc<Self>,
+        guild: GuildId,
+        empty: bool,
+        still_empty: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let mut pending = self.empty_leave.lock().unwrap_or_else(|e| e.into_inner());
+        if !empty {
+            if let Some(task) = pending.remove(&guild) {
+                task.abort();
+            }
+            return;
+        }
+        if pending.get(&guild).is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let bot = self.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(EMPTY_LEAVE).await;
+            // Out of the map before leaving, so a late cancel cannot abort the leave halfway.
+            {
+                let mut pending = bot.empty_leave.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.get(&guild).is_some_and(|t| t.id() == tokio::task::id()) {
+                    pending.remove(&guild);
+                }
+            }
+            if still_empty() && bot.stop(guild).await {
+                tracing::info!("left {guild}: voice channel empty");
+            }
+        });
+        pending.insert(guild, task);
+    }
+
     /// Clears the queue, stops playback and leaves the voice channel. Returns whether a player
     /// existed; the voice channel is left either way.
     pub async fn stop(&self, guild: GuildId) -> bool {
@@ -695,6 +737,55 @@ mod tests {
         assert!(bot.has_player(guild));
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!bot.has_player(guild));
+    }
+
+    /// Drives `listeners_changed` the way voice updates do, with the room's state in `empty`.
+    fn report(bot: &Arc<Bot>, guild: GuildId, empty: &Arc<std::sync::atomic::AtomicBool>, now_empty: bool) {
+        use std::sync::atomic::Ordering;
+        empty.store(now_empty, Ordering::SeqCst);
+        let check = empty.clone();
+        bot.listeners_changed(guild, now_empty, move || check.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_restarts_after_someone_came_back() {
+        let (bot, guild) = (bot(), GuildId::new(4));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        report(&bot, guild, &empty, false);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        report(&bot, guild, &empty, true);
+        // 31 s after the first leave, but only 6 s after the room emptied again.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(bot.has_player(guild), "left 6 s after the channel emptied, not 30 s");
+        tokio::time::sleep(EMPTY_LEAVE).await;
+        assert!(!bot.has_player(guild));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_is_not_postponed_by_other_updates() {
+        let (bot, guild) = (bot(), GuildId::new(5));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(!bot.has_player(guild));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_is_cancelled_when_someone_stays() {
+        let (bot, guild) = (bot(), GuildId::new(6));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        report(&bot, guild, &empty, false);
+        tokio::time::sleep(EMPTY_LEAVE * 2).await;
+        assert!(bot.has_player(guild));
     }
 
     #[test]

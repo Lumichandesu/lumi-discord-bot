@@ -414,16 +414,8 @@ impl EventHandler for Handler {
 
     async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
         let Some(guild) = new.guild_id.filter(|g| self.bot.has_player(*g)) else { return };
-        if Self::humans_with_bot(&ctx, guild) != Some(0) {
-            return;
-        }
-        let bot = self.bot.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if Self::humans_with_bot(&ctx, guild) == Some(0) && bot.stop(guild).await {
-                tracing::info!("left {guild}: voice channel empty");
-            }
-        });
+        let empty = Self::humans_with_bot(&ctx, guild) == Some(0);
+        self.bot.listeners_changed(guild, empty, move || Self::humans_with_bot(&ctx, guild) == Some(0));
     }
 }
 
