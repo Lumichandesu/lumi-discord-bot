@@ -1,6 +1,7 @@
 //! Listening history kept in SQLite (`data/stats.sqlite`), genre detection, and the stats embeds.
 //!
-//! The schema and queries match the TypeScript bot, so an existing database keeps working.
+//! The schema and queries match the TypeScript bot, so an existing database keeps working. The
+//! bot adds one index, `idx_guild_title`, which the old bot ignores.
 //! Every database call runs on tokio's blocking pool, never on the async workers.
 
 use std::collections::HashMap;
@@ -32,7 +33,25 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS idx_guild_user ON play_history(guild_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_guild_genre ON play_history(guild_id, genre);
   CREATE INDEX IF NOT EXISTS idx_guild_artist ON play_history(guild_id, artist);
+  CREATE INDEX IF NOT EXISTS idx_guild_title ON play_history(guild_id, title);
 ";
+// `idx_guild_title` serves the unique-track count and the song rankings from the index alone; without
+// it they read every row of the server. Per-user queries name `idx_guild_user`: without table
+// statistics SQLite would otherwise walk the whole server in genre, artist or title order to save
+// a small sort.
+
+const SERVER_TOTALS: &str =
+    "SELECT COUNT(*) AS total, COUNT(DISTINCT title) AS uniqueTracks FROM play_history WHERE guild_id = ?";
+const SERVER_TRACKS: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT 5";
+const LEADERBOARD: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT ?";
+const USER_GENRES: &str =
+    "SELECT genre, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? GROUP BY genre ORDER BY count DESC LIMIT 5";
+const USER_ARTISTS: &str =
+    "SELECT artist AS name, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? AND artist != 'Unknown Artist' GROUP BY artist ORDER BY count DESC LIMIT 5";
+const USER_TRACKS: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? GROUP BY title ORDER BY count DESC LIMIT 5";
 
 /// The genre cache is emptied once it holds more than this many entries.
 const GENRE_CACHE_MAX: usize = 2000;
@@ -117,7 +136,7 @@ fn round_percent(count: i64, total: i64) -> i64 {
 
 pub fn server_summary(conn: &Connection, guild: &str) -> rusqlite::Result<ServerSummary> {
     let (total_plays, unique_tracks): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*) AS total, COUNT(DISTINCT title) AS uniqueTracks FROM play_history WHERE guild_id = ?",
+        SERVER_TOTALS,
         [guild],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -140,7 +159,7 @@ pub fn server_summary(conn: &Connection, guild: &str) -> rusqlite::Result<Server
         )?,
         top_tracks: items(
             conn,
-            "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT 5",
+            SERVER_TRACKS,
             [guild],
         )?,
         top_listeners: items(
@@ -164,18 +183,18 @@ pub fn user_summary(conn: &Connection, guild: &str, user: &str) -> rusqlite::Res
         total_plays,
         top_genres: genres(
             conn,
-            "SELECT genre, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? GROUP BY genre ORDER BY count DESC LIMIT 5",
+            USER_GENRES,
             [guild, user],
             total_plays,
         )?,
         top_artists: items(
             conn,
-            "SELECT artist AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? AND artist != 'Unknown Artist' GROUP BY artist ORDER BY count DESC LIMIT 5",
+            USER_ARTISTS,
             [guild, user],
         )?,
         top_tracks: items(
             conn,
-            "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? GROUP BY title ORDER BY count DESC LIMIT 5",
+            USER_TRACKS,
             [guild, user],
         )?,
     })
@@ -184,7 +203,7 @@ pub fn user_summary(conn: &Connection, guild: &str, user: &str) -> rusqlite::Res
 pub fn leaderboard(conn: &Connection, guild: &str, limit: i64) -> rusqlite::Result<Vec<ItemStat>> {
     items(
         conn,
-        "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT ?",
+        LEADERBOARD,
         params![guild, limit],
     )
 }
@@ -236,6 +255,11 @@ impl Stats {
         }
         let conn = Connection::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
         init(&conn).map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
+        // Fold the write-ahead log into the database and empty it. A log left by a killed process,
+        // or by building an index on an existing history, is otherwise read in full on every open.
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(())) {
+            tracing::warn!("could not checkpoint {}: {e}", path.display());
+        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)), http, genre_cache: Mutex::new(HashMap::new()) })
     }
 
@@ -440,6 +464,7 @@ fn field_value(s: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -553,6 +578,118 @@ mod tests {
         assert_eq!(top[0], ItemStat { name: "Song 11".into(), count: 12 });
         assert_eq!(top[9], ItemStat { name: "Song 2".into(), count: 3 });
         assert!(leaderboard(&conn, "none", 10).unwrap().is_empty());
+    }
+
+    /// The plan SQLite picks for `sql`, one detail line per step.
+    fn plan(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn rankings_read_indexes_not_the_table() {
+        let conn = db();
+        // A database made by the old bot, which had no title index, gets one.
+        conn.execute_batch("DROP INDEX idx_guild_title").unwrap();
+        init(&conn).unwrap();
+        for (sql, args) in [(SERVER_TRACKS, vec!["g"]), (LEADERBOARD, vec!["g", "10"]), (SERVER_TOTALS, vec!["g"])] {
+            let p = plan(&conn, sql, rusqlite::params_from_iter(args));
+            assert!(p.contains("COVERING INDEX idx_guild_title (guild_id=?)"), "{p}");
+        }
+        for sql in [USER_GENRES, USER_ARTISTS, USER_TRACKS] {
+            let p = plan(&conn, sql, ["g", "u"]);
+            assert!(p.contains("idx_guild_user (guild_id=? AND user_id=?)"), "{p}");
+        }
+    }
+
+    #[test]
+    fn open_folds_a_leftover_log() {
+        let dir = std::env::temp_dir().join(format!("lumi-stats-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("data").join("stats.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let wal = dir.join("data").join("stats.sqlite-wal");
+        {
+            // A history from the old bot, left by a process that never closed the database.
+            let conn = Connection::open(&path).unwrap();
+            init(&conn).unwrap();
+            conn.execute_batch("DROP INDEX idx_guild_title").unwrap();
+            for i in 0..200 {
+                play(&conn, "g", "u", &format!("Song {i}"), "A", "Rock");
+            }
+            std::mem::forget(conn);
+        }
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        let stats = Stats::open(&path, reqwest::Client::new()).unwrap();
+        assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0, "the log was not emptied");
+        let conn = stats.conn.lock().unwrap();
+        assert_eq!(leaderboard(&conn, "g", 10).unwrap().len(), 10);
+        drop(conn);
+        drop(stats);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A year of history in a busy server: 200,000 plays in 20 servers (half of them in one),
+    /// 3,000 songs, 600 artists, 80 listeners, in a database file with WAL as the bot opens it.
+    #[test]
+    #[ignore]
+    fn bench_stats_queries() {
+        use crate::bench::{p50, report};
+        let dir = std::env::temp_dir().join(format!("lumi-stats-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.sqlite");
+        let started = Instant::now();
+        {
+            let conn = Connection::open(&path).unwrap();
+            init(&conn).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let mut rng = fastrand::Rng::with_seed(7);
+            let genres = ["Pop", "Rock", "J-Pop", "K-Pop", "Hip-Hop", "Lo-Fi", "Jazz", "Other"];
+            for i in 0..200_000 {
+                let guild = if i % 2 == 0 { "1000".to_string() } else { format!("{}", 1001 + rng.usize(..19)) };
+                // Skewed like real listening: a few songs get most plays.
+                let song = (rng.f64().powi(3) * 3000.0) as usize;
+                let p = Play {
+                    guild_id: guild,
+                    user_id: format!("{}", 500_000_000_000_000_000u64 + rng.u64(..80)),
+                    title: format!("Song title number {song} (Official Video)"),
+                    artist: if song.is_multiple_of(10) { String::new() } else { format!("Artist {}", song % 600) },
+                    duration: 200,
+                };
+                insert(&conn, &p, genres[song % genres.len()]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        println!("filled in {:.1}s", started.elapsed().as_secs_f32());
+        let conn = Connection::open(&path).unwrap();
+        let started = Instant::now();
+        init(&conn).unwrap();
+        println!("init on the full database in {} ms", started.elapsed().as_millis());
+        let user = "500000000000000003";
+        report("server_summary (100k-play server)", p50(15, 1, || {
+            std::hint::black_box(server_summary(&conn, "1000").unwrap());
+        }));
+        report("server_summary (5k-play server)", p50(15, 3, || {
+            std::hint::black_box(server_summary(&conn, "1005").unwrap());
+        }));
+        report("user_summary", p50(15, 3, || {
+            std::hint::black_box(user_summary(&conn, "1000", user).unwrap());
+        }));
+        report("leaderboard (top 10)", p50(15, 3, || {
+            std::hint::black_box(leaderboard(&conn, "1000", 10).unwrap());
+        }));
+        let p = Play { guild_id: "1000".into(), user_id: user.into(), title: "New".into(), artist: "A".into(), duration: 1 };
+        report("insert (one play, own transaction)", p50(15, 20, || insert(&conn, &p, "Pop").unwrap()));
+        if std::env::var_os("KEEP_BENCH_DB").is_some() {
+            println!("kept {}", path.display());
+            return;
+        }
+        drop(conn);
+        let size: u64 = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+        println!("database files: {} KB", size / 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
