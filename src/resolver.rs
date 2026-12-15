@@ -711,7 +711,7 @@ impl Resolver {
         } else {
             tokio::process::Command::new(&self.ytdlp)
         };
-        cmd.args(&self.extra_args).args(YTDLP_ARGS).arg(target).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        cmd.args(spawn_args(&self.extra_args, target)).stdin(std::process::Stdio::null()).kill_on_drop(true);
 
         let output = tokio::time::timeout(YTDLP_TIMEOUT, cmd.output())
             .await
@@ -731,6 +731,12 @@ impl Resolver {
         }
         String::from_utf8(output.stdout).map_err(|_| "yt-dlp returned invalid text.".into())
     }
+}
+
+/// The command line of a spawned yt-dlp, without the program. `--` ends the options, so a target
+/// can never be read as one, whatever text it starts with.
+fn spawn_args<'a>(extra_args: &'a [String], target: &'a str) -> Vec<&'a str> {
+    extra_args.iter().map(String::as_str).chain(YTDLP_ARGS).chain(["--", target]).collect()
 }
 
 /// The WEB client version yt-dlp itself sends to InnerTube.
@@ -875,6 +881,15 @@ mod tests {
         assert_ne!(cache_key("https://youtu.be/dQw4w9WgXcQ"), cache_key("https://youtu.be/dqw4w9wgxcq"));
         assert_eq!(cache_key("https://YOUTU.BE/dQw4w9WgXcQ"), cache_key("https://youtu.be/dQw4w9WgXcQ"));
         assert_eq!(cache_key(" Rick Astley never gonna "), cache_key("rick astley never gonna"));
+    }
+
+    #[test]
+    fn spawned_ytdlp_never_reads_the_target_as_an_option() {
+        let extra = vec!["--proxy".to_string(), "socks5://p".to_string()];
+        let args = spawn_args(&extra, "--exec=touch /tmp/pwned");
+        assert_eq!(&args[..2], ["--proxy", "socks5://p"]);
+        assert_eq!(&args[args.len() - 2..], ["--", "--exec=touch /tmp/pwned"]);
+        assert_eq!(args.iter().filter(|a| **a == "--").count(), 1);
     }
 
     #[test]
