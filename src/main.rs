@@ -299,10 +299,12 @@ impl Handler {
             },
             "btn_loop" => {
                 let mode = bot.with_player(guild, |p| p.queue.cycle_repeat()).unwrap_or_default();
+                bot.queue_changed(guild);
                 refreshed().unwrap_or_else(|| ephemeral(format!("🔁 Loop mode: `{}`", mode.as_str().to_uppercase())))
             }
             "btn_shuffle" => {
                 let n = bot.with_player(guild, |p| p.queue.shuffle(&mut fastrand::Rng::new())).unwrap_or(0);
+                bot.queue_changed(guild);
                 ephemeral(if n > 0 { format!("🔀 Shuffled **{n}** tracks.") } else { "❌ Queue is empty.".into() })
             }
             "btn_stop" => {
@@ -414,16 +416,8 @@ impl EventHandler for Handler {
 
     async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
         let Some(guild) = new.guild_id.filter(|g| self.bot.has_player(*g)) else { return };
-        if Self::humans_with_bot(&ctx, guild) != Some(0) {
-            return;
-        }
-        let bot = self.bot.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            if Self::humans_with_bot(&ctx, guild) == Some(0) && bot.stop(guild).await {
-                tracing::info!("left {guild}: voice channel empty");
-            }
-        });
+        let empty = Self::humans_with_bot(&ctx, guild) == Some(0);
+        self.bot.listeners_changed(guild, empty, move || Self::humans_with_bot(&ctx, guild) == Some(0));
     }
 }
 

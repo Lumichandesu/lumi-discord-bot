@@ -21,6 +21,8 @@ use crate::stats::{Play, Stats};
 
 /// Leave after this long with nothing playing and nothing queued.
 const IDLE_LEAVE: Duration = Duration::from_secs(180);
+/// Leave this long after the last listener left the bot's voice channel.
+const EMPTY_LEAVE: Duration = Duration::from_secs(30);
 /// Stream URLs older than this are resolved again before playing. Googlevideo URLs last about
 /// 6 h, SoundCloud HLS URLs much less.
 const STREAM_MAX_AGE: Duration = Duration::from_secs(30 * 60);
@@ -85,6 +87,8 @@ pub struct Bot {
     join_locks: Mutex<HashMap<GuildId, Arc<tokio::sync::Mutex<()>>>>,
     /// Play commands still running, per guild.
     in_flight: Mutex<HashMap<GuildId, Flight>>,
+    /// Pending leaves of voice channels that no listener is left in, per guild.
+    empty_leave: Mutex<HashMap<GuildId, JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ impl Bot {
             players: Mutex::new(HashMap::new()),
             join_locks: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            empty_leave: Mutex::new(HashMap::new()),
         }
     }
 
@@ -185,15 +190,7 @@ impl Bot {
         joined?;
         track.requester = Some(user);
 
-        let start_now = {
-            let mut players = self.players();
-            let player = players.entry(guild).or_default();
-            if player.queue.is_full() {
-                return Err(queue_full());
-            }
-            player.text_channel = Some(text_channel);
-            player.queue.enqueue(track.clone())
-        };
+        let start_now = self.enqueue(guild, text_channel, track.clone())?;
         self.flight(guild, |f| f.joined = false);
         if start_now {
             self.play_current(guild, Start::First).await;
@@ -201,6 +198,24 @@ impl Bot {
             self.queue_changed(guild);
         }
         Ok(PlayOutcome { queued: !start_now, track })
+    }
+
+    /// Adds a resolved track to the guild's player. Returns whether it should start now. The
+    /// player exists from the join on; when it is gone, `stop` ran (the idle or empty-channel
+    /// timer, or a stop command) while the track was loading, and the bot has left the channel.
+    fn enqueue(&self, guild: GuildId, text_channel: ChannelId, track: Track) -> Result<bool, String> {
+        let mut players = self.players();
+        let player = players.get_mut(&guild).ok_or("Playback was stopped while the track was loading.")?;
+        if player.queue.is_full() {
+            return Err(format!("The queue is full ({MAX_UPCOMING} tracks)."));
+        }
+        player.text_channel = Some(text_channel);
+        Ok(player.queue.enqueue(track))
+    }
+
+    /// Play commands still running in the guild.
+    fn plays_in_flight(&self, guild: GuildId) -> usize {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).get(&guild).map_or(0, |f| f.count)
     }
 
     fn enter_flight(&self, guild: GuildId) -> InFlight<'_> {
@@ -450,6 +465,12 @@ impl Bot {
         let bot = self.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(IDLE_LEAVE).await;
+            // A play command still loading a track is about to use this player: leaving now would
+            // answer it with a track that never plays. Wait another round; if it fails, the queue
+            // is still idle then.
+            while bot.plays_in_flight(guild) > 0 {
+                tokio::time::sleep(IDLE_LEAVE).await;
+            }
             // Take our own handle out first: stop() aborts `idle_task`, which would cancel this
             // task before it finishes leaving the channel.
             let idle = bot.with_player(guild, |p| {
@@ -467,6 +488,43 @@ impl Bot {
         if let Some(old) = self.with_player(guild, |p| p.idle_task.replace(task)).flatten() {
             old.abort();
         }
+    }
+
+    /// Called on voice updates in a guild with a player. `empty` says whether the bot's voice
+    /// channel has no listeners now; `still_empty` checks again when `EMPTY_LEAVE` is over.
+    /// A listener coming back cancels the pending leave, so the channel must stay empty for the
+    /// whole delay. More updates while it is empty keep the first deadline.
+    pub fn listeners_changed(
+        self: &Arc<Self>,
+        guild: GuildId,
+        empty: bool,
+        still_empty: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let mut pending = self.empty_leave.lock().unwrap_or_else(|e| e.into_inner());
+        if !empty {
+            if let Some(task) = pending.remove(&guild) {
+                task.abort();
+            }
+            return;
+        }
+        if pending.get(&guild).is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let bot = self.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(EMPTY_LEAVE).await;
+            // Out of the map before leaving, so a late cancel cannot abort the leave halfway.
+            {
+                let mut pending = bot.empty_leave.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.get(&guild).is_some_and(|t| t.id() == tokio::task::id()) {
+                    pending.remove(&guild);
+                }
+            }
+            if still_empty() && bot.stop(guild).await {
+                tracing::info!("left {guild}: voice channel empty");
+            }
+        });
+        pending.insert(guild, task);
     }
 
     /// Clears the queue, stops playback and leaves the voice channel. Returns whether a player
@@ -627,5 +685,118 @@ impl EventHandler for Disconnected {
             }
         });
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bot() -> Arc<Bot> {
+        Arc::new(Bot::new(Songbird::serenity(), reqwest::Client::new(), None))
+    }
+
+    fn track(title: &str) -> Track {
+        Track {
+            title: title.into(),
+            url: format!("https://example.com/{title}"),
+            author: String::new(),
+            duration: 60,
+            thumbnail: None,
+            stream_url: "https://example.com/stream".into(),
+            protocol: None,
+            http_headers: Vec::new(),
+            filesize: None,
+            resolved_at: Instant::now(),
+            platform: "YOUTUBE",
+            requester: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_leave_waits_for_a_play_still_loading() {
+        let bot = bot();
+        let guild = GuildId::new(1);
+        bot.players().entry(guild).or_default();
+        let flight = bot.enter_flight(guild);
+        bot.arm_idle(guild);
+        tokio::time::sleep(IDLE_LEAVE + Duration::from_secs(1)).await;
+        assert!(bot.has_player(guild), "left while a play command was loading a track");
+        drop(flight);
+        tokio::time::sleep(IDLE_LEAVE).await;
+        assert!(!bot.has_player(guild), "did not leave once the play command was gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_leave_after_the_timeout() {
+        let bot = bot();
+        let guild = GuildId::new(2);
+        bot.players().entry(guild).or_default();
+        bot.arm_idle(guild);
+        tokio::time::sleep(IDLE_LEAVE - Duration::from_secs(1)).await;
+        assert!(bot.has_player(guild));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!bot.has_player(guild));
+    }
+
+    /// Drives `listeners_changed` the way voice updates do, with the room's state in `empty`.
+    fn report(bot: &Arc<Bot>, guild: GuildId, empty: &Arc<std::sync::atomic::AtomicBool>, now_empty: bool) {
+        use std::sync::atomic::Ordering;
+        empty.store(now_empty, Ordering::SeqCst);
+        let check = empty.clone();
+        bot.listeners_changed(guild, now_empty, move || check.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_restarts_after_someone_came_back() {
+        let (bot, guild) = (bot(), GuildId::new(4));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        report(&bot, guild, &empty, false);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        report(&bot, guild, &empty, true);
+        // 31 s after the first leave, but only 6 s after the room emptied again.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(bot.has_player(guild), "left 6 s after the channel emptied, not 30 s");
+        tokio::time::sleep(EMPTY_LEAVE).await;
+        assert!(!bot.has_player(guild));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_is_not_postponed_by_other_updates() {
+        let (bot, guild) = (bot(), GuildId::new(5));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(!bot.has_player(guild));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_leave_is_cancelled_when_someone_stays() {
+        let (bot, guild) = (bot(), GuildId::new(6));
+        let empty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bot.players().entry(guild).or_default();
+        report(&bot, guild, &empty, true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        report(&bot, guild, &empty, false);
+        tokio::time::sleep(EMPTY_LEAVE * 2).await;
+        assert!(bot.has_player(guild));
+    }
+
+    #[test]
+    fn enqueue_fails_when_the_player_was_stopped_meanwhile() {
+        let bot = bot();
+        let guild = GuildId::new(3);
+        let text = ChannelId::new(9);
+        assert!(bot.enqueue(guild, text, track("a")).is_err(), "a stopped player must not report success");
+        bot.players().entry(guild).or_default();
+        assert_eq!(bot.enqueue(guild, text, track("a")), Ok(true));
+        assert_eq!(bot.enqueue(guild, text, track("b")), Ok(false));
+        assert_eq!(bot.with_player(guild, |p| p.text_channel), Some(Some(text)));
     }
 }
