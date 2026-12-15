@@ -599,11 +599,27 @@ async fn shutdown_signal() {
 async fn run(config: Config) -> Result<(), String> {
     let songbird = songbird::Songbird::serenity();
     let http = http_client();
-    let stats = stats::Stats::open(std::path::Path::new(stats::DB_PATH), http.clone())?;
-    let bot = Arc::new(Bot::new(songbird.clone(), http, Some(stats)));
+    let bot = Arc::new(Bot::new(songbird.clone(), http.clone(), None));
     let playing = Arc::downgrade(&bot);
     bot.resolver.worker.keep_while(move || playing.upgrade().is_some_and(|b| b.is_playing()));
+    // First what the first /play needs and takes longest: the warm yt-dlp process. The play
+    // history is only needed when a song ends or for /stats, so it opens on the blocking pool
+    // while the bot logs in to Discord, instead of before it.
     bot.resolver.worker.prewarm();
+    let opening = {
+        let bot = bot.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            match stats::Stats::open(std::path::Path::new(stats::DB_PATH), http) {
+                Ok(stats) => {
+                    tracing::info!("play history opened in {} ms", started.elapsed().as_millis());
+                    let _ = bot.stats.set(Arc::new(stats));
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        })
+    };
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
@@ -624,5 +640,16 @@ async fn run(config: Config) -> Result<(), String> {
         shards.shutdown_all().await;
     });
 
-    client.start().await.map_err(|e| format!("Discord login failed: {e}"))
+    // A history file that cannot be opened stops the bot, as before, but only after trying it
+    // beside the login.
+    let login = client.start();
+    tokio::pin!(login);
+    tokio::select! {
+        result = &mut login => result.map_err(|e| format!("Discord login failed: {e}")),
+        opened = opening => match opened {
+            Ok(Ok(())) => login.await.map_err(|e| format!("Discord login failed: {e}")),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(format!("could not open the play history: {e}")),
+        },
+    }
 }
