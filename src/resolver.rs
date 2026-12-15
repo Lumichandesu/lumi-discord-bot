@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use url::{Host, Url};
 
+use crate::diskcache::{self, DiskCache, Hit};
 use crate::worker::Worker;
 
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -108,16 +109,41 @@ pub fn classify(input: &str) -> Target {
     }
 }
 
-/// The resolve cache key: search text ignores case, links keep it (YouTube ids are case-sensitive).
+/// The resolve cache key: search text ignores case and repeated spaces, links keep their case
+/// (YouTube ids are case-sensitive).
 fn cache_key(input: &str) -> String {
     match classify(input) {
-        Target::Search(q) => q.to_lowercase(),
+        Target::Search(q) => q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
         Target::Direct(url) | Target::Bridge(url, _) => url,
     }
 }
 
 /// Addresses the bot must never fetch for a user: loopback, private, link-local (cloud metadata),
 /// carrier-grade NAT, unique-local, multicast and unspecified.
+/// Opens the disk cache on a thread of its own, so a slow or sleeping disk does not hold up startup.
+fn open_disk_cache(slot: Arc<OnceLock<Arc<DiskCache>>>, path: std::path::PathBuf, max_bytes: u64) {
+    let spawned = std::thread::Builder::new().name("search-cache".into()).spawn(move || {
+        let started = Instant::now();
+        match DiskCache::open(&path, max_bytes) {
+            Ok(cache) => {
+                tracing::info!(
+                    "search cache: {} entries, {:.1} MB of {} MB in {} (opened in {} ms)",
+                    cache.len_blocking(),
+                    cache.used_bytes_blocking() as f64 / 1048576.0,
+                    max_bytes / 1048576,
+                    path.display(),
+                    started.elapsed().as_millis()
+                );
+                let _ = slot.set(Arc::new(cache));
+            }
+            Err(e) => tracing::warn!("search cache is off: {e}"),
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("search cache is off: {e}");
+    }
+}
+
 pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -387,6 +413,8 @@ pub struct Resolver {
     /// `extra_args` send yt-dlp through a proxy, another address or with cookies.
     routed_args: bool,
     cache: Mutex<HashMap<String, (Instant, Track)>>,
+    /// Lookups kept on disk across restarts; set once the file has opened in the background.
+    disk: Arc<OnceLock<Arc<DiskCache>>>,
     /// InnerTube searches that failed in a row, and until when it is skipped.
     search_misses: Mutex<(u32, Option<Instant>)>,
     /// Spawned yt-dlp runs one at a time, like the old bot, to keep CPU spikes low on small machines.
@@ -403,6 +431,11 @@ impl Resolver {
             std::env::var("YTDLP_EXTRA_ARGS").unwrap_or_default().split_whitespace().map(String::from).collect();
         let ytdlp = find_ytdlp();
         let worker_args = extra_args.iter().cloned().chain(YTDLP_ARGS.iter().map(|a| a.to_string())).collect();
+        let disk = Arc::new(OnceLock::new());
+        // Unit tests never touch the real file in the working directory.
+        if let Some((path, max_bytes)) = diskcache::config_from_env().filter(|_| !cfg!(test)) {
+            open_disk_cache(disk.clone(), path, max_bytes);
+        }
         Self {
             http,
             worker: Worker::new(&ytdlp, worker_args),
@@ -410,6 +443,7 @@ impl Resolver {
             routed_args: extra_args.iter().any(|a| ROUTING_OPTS.iter().any(|o| a == o || a.starts_with(&format!("{o}=")))),
             extra_args,
             cache: Mutex::new(HashMap::new()),
+            disk,
             search_misses: Mutex::new((0, None)),
             gate: tokio::sync::Mutex::new(()),
             refreshing: Mutex::new(HashMap::new()),
@@ -432,7 +466,16 @@ impl Resolver {
         }
     }
 
+    /// Keeps a lookup in memory and on disk.
     fn store(&self, key: String, track: &Track) {
+        if let Some(disk) = self.disk.get().cloned() {
+            let (key, track) = (key.clone(), track.clone());
+            tokio::task::spawn_blocking(move || disk.put_blocking(&key, &track));
+        }
+        self.store_memory(key, track);
+    }
+
+    fn store_memory(&self, key: String, track: &Track) {
         let Ok(mut cache) = self.cache.lock() else { return };
         if cache.len() >= CACHE_MAX
             && let Some(oldest) = cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone())
@@ -445,6 +488,9 @@ impl Resolver {
     pub async fn resolve(&self, input: &str) -> Result<Track, String> {
         let key = cache_key(input);
         if let Some(t) = self.cached(&key) {
+            return Ok(t);
+        }
+        if let Some(t) = self.disk_lookup(&key, input).await {
             return Ok(t);
         }
 
@@ -486,6 +532,32 @@ impl Resolver {
         }
         self.store(key, &track);
         Ok(track)
+    }
+
+    /// The disk entry for `key`, or `None` when there is none, the disk is slow, or the entry
+    /// cannot be used. A stream URL that is still young is used as is; an older one is replaced
+    /// by the player before the track starts (or by the prefetch while the track before it plays).
+    async fn disk_lookup(&self, key: &str, input: &str) -> Option<Track> {
+        let disk = self.disk.get()?.clone();
+        let owned = key.to_string();
+        let job = tokio::task::spawn_blocking(move || disk.get_blocking(&owned));
+        let Hit { mut track, age } = tokio::time::timeout(diskcache::READ_WAIT, job).await.ok()?.ok()??;
+        if !matches!(classify(input), Target::Search(_)) {
+            // A link's host may point somewhere else now.
+            ensure_public(&track.url).await.ok()?;
+            ensure_public(&track.stream_url).await.ok()?;
+        }
+        match Instant::now().checked_sub(age) {
+            Some(made) => track.resolved_at = made,
+            // The machine started more recently than the entry was saved, so the age cannot be
+            // shown: open the saved page again, which still skips the search.
+            None => {
+                let fresh = self.refresh(&track).await.ok()?;
+                track.set_stream(&fresh);
+            }
+        }
+        self.store_memory(key.to_string(), &track);
+        Some(track)
     }
 
     /// Runs yt-dlp again on the track's page to get a fresh stream URL (the cache is skipped).
@@ -822,6 +894,30 @@ fn find_ytdlp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_search_found_before_is_answered_disk_lookup() {
+        let resolver = Resolver::new(reqwest::Client::new());
+        let path = crate::diskcache::tests::temp_path("resolver");
+        let disk = Arc::new(DiskCache::open(&path, 1 << 30).unwrap());
+        let mut saved = crate::diskcache::tests::track(3);
+        saved.platform = "YOUTUBE";
+        disk.put_blocking(&cache_key("YOASOBI idol"), &saved);
+        resolver.disk.set(disk).ok().unwrap();
+        // Typed differently: case and spacing do not matter. No network is used.
+        let track = resolver.resolve("  yoasobi   IDOL ").await.unwrap();
+        assert_eq!(track.url, saved.url);
+        assert_eq!(track.stream_url, saved.stream_url);
+        assert!(track.resolved_at.elapsed() < Duration::from_secs(5));
+        // Now also in memory.
+        assert!(resolver.cached(&cache_key("yoasobi idol")).is_some());
+    }
+
+    #[test]
+    fn search_keys_ignore_repeated_spaces() {
+        assert_eq!(cache_key("yoasobi   idol"), cache_key("Yoasobi Idol"));
+        assert_eq!(cache_key("\tyoasobi\u{3000}idol "), cache_key("yoasobi idol"));
+    }
 
     fn provider(s: &str) -> Option<Provider> {
         detect_provider(&Url::parse(s).unwrap())

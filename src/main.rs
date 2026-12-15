@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod bench;
 mod commands;
+mod diskcache;
 mod embed;
 mod lyrics;
 mod player;
