@@ -275,7 +275,7 @@ async fn dispatch(bot: &Arc<Bot>, inv: &Invocation, guild: Option<GuildId>, name
         }
         "help" => Reply::embed(help_embed()),
         "stats" | "mystats" | "top" => {
-            let (guild, Some(db)) = (g()?, bot.stats.as_ref()) else { return Ok(Reply::silent()) };
+            let (guild, Some(db)) = (g()?, bot.stats.get()) else { return Ok(Reply::silent()) };
             let own = (inv.user, inv.username.clone());
             let first = args.split_whitespace().next().unwrap_or("").to_lowercase();
             let target = match name {

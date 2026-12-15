@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serenity::all::{CreateEmbed, Timestamp};
 
@@ -105,6 +105,19 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.query_row("PRAGMA journal_mode = WAL;", [], |_| Ok(()))?;
     conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
     conn.execute_batch(SCHEMA)
+}
+
+/// The genre this server's history already holds for the same title and artist (not "Other",
+/// which may only mean the lookup failed then). Read from `idx_guild_title`; the first match is
+/// taken, since one song keeps one genre.
+pub fn known_genre(conn: &Connection, guild: &str, title: &str, artist: &str) -> rusqlite::Result<Option<String>> {
+    let artist = if artist.is_empty() { "Unknown Artist" } else { artist };
+    conn.prepare_cached(
+        "SELECT genre FROM play_history INDEXED BY idx_guild_title
+         WHERE guild_id = ? AND title = ? AND artist = ? AND genre != 'Other' LIMIT 1",
+    )?
+    .query_row(params![guild, title, artist], |r| r.get(0))
+    .optional()
 }
 
 pub fn insert(conn: &Connection, play: &Play, genre: &str) -> rusqlite::Result<()> {
@@ -286,14 +299,19 @@ impl Stats {
         genre.to_string()
     }
 
-    /// Keyword match first, then the public iTunes search API, then "Other". Results are cached.
-    pub async fn detect_genre(&self, title: &str, artist: &str) -> String {
+    /// Cheapest first: memory, a keyword match, this server's history on disk, then the public
+    /// iTunes search API (up to 2 s), then "Other". Results are kept in memory.
+    pub async fn detect_genre(&self, guild: &str, title: &str, artist: &str) -> String {
         let key = format!("{artist} - {title}").to_lowercase();
         if let Some(g) = self.genre_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return g.clone();
         }
         if let Some(g) = keyword_genre(&key) {
             return self.cache_genre(key, g);
+        }
+        let (g, t, a) = (guild.to_string(), title.to_string(), artist.to_string());
+        if let Ok(Some(genre)) = self.with_conn(move |c| known_genre(c, &g, &t, &a)).await {
+            return self.cache_genre(key, &genre);
         }
         let genre = match itunes_term(artist, title) {
             Some(term) => self.itunes_genre(&term).await,
@@ -333,7 +351,7 @@ impl Stats {
     pub fn record(self: &Arc<Self>, play: Play) {
         let stats = self.clone();
         tokio::spawn(async move {
-            let genre = stats.detect_genre(&play.title, &play.artist).await;
+            let genre = stats.detect_genre(&play.guild_id, &play.title, &play.artist).await;
             if let Err(e) = stats.with_conn(move |c| insert(c, &play, &genre)).await {
                 tracing::error!("[Stats Log Error] {e}");
             }
@@ -517,8 +535,24 @@ mod tests {
             http: reqwest::Client::new(),
             genre_cache: Mutex::new(HashMap::new()),
         };
-        assert_eq!(stats.detect_genre("Idol", "YOASOBI").await, "J-Pop");
+        assert_eq!(stats.detect_genre("g", "Idol", "YOASOBI").await, "J-Pop");
         assert_eq!(stats.genre_cache.lock().unwrap().get("yoasobi - idol").map(String::as_str), Some("J-Pop"));
+    }
+
+    #[tokio::test]
+    async fn genre_from_history_skips_the_web_lookup() {
+        let conn = db();
+        play(&conn, "g", "u", "Quiet Harbor", "Nobody Known", "Soundtrack");
+        play(&conn, "g", "u", "Other Tune", "Nobody Known", "Other");
+        let stats = Stats {
+            conn: Arc::new(Mutex::new(conn)),
+            // Any web lookup fails at once, so only the history can answer "Soundtrack".
+            http: reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()).build().unwrap(),
+            genre_cache: Mutex::new(HashMap::new()),
+        };
+        assert_eq!(stats.detect_genre("g", "Quiet Harbor", "Nobody Known").await, "Soundtrack");
+        // "Other" in history may be a failed lookup, so it is not reused: the web is asked (and fails here).
+        assert_eq!(stats.detect_genre("g", "Other Tune", "Nobody Known").await, "Other");
     }
 
     #[test]
@@ -682,6 +716,12 @@ mod tests {
         }));
         let p = Play { guild_id: "1000".into(), user_id: user.into(), title: "New".into(), artist: "A".into(), duration: 1 };
         report("insert (one play, own transaction)", p50(15, 20, || insert(&conn, &p, "Pop").unwrap()));
+        report("known_genre (genre from history)", p50(15, 200, || {
+            std::hint::black_box(known_genre(&conn, "1000", "Song title number 6 (Official Video)", "Artist 6").unwrap());
+        }));
+        let started = Instant::now();
+        drop(Stats::open(&path, reqwest::Client::new()).unwrap());
+        println!("BENCH Stats::open on the full database: {:.1} ms (was on the startup path)", started.elapsed().as_secs_f64() * 1e3);
         if std::env::var_os("KEEP_BENCH_DB").is_some() {
             println!("kept {}", path.display());
             return;
