@@ -28,3 +28,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+# Paused-clock tests of the idle and empty-channel timers; same tokio, one more feature.
+tokio = { version = "1", features = ["test-util"] }
