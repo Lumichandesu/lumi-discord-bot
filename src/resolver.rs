@@ -94,14 +94,25 @@ pub enum Target {
     Bridge(String, Provider),
 }
 
+/// Links are returned as the URL parser serialized them, never as typed: the host checks and
+/// yt-dlp must read the same host, and Python parses odd text such as `http://a.com\@b/`
+/// differently.
 pub fn classify(input: &str) -> Target {
     let input = input.trim();
     match Url::parse(input) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => match detect_provider(&url) {
-            Some(p) if p.is_bridge() => Target::Bridge(input.to_string(), p),
-            _ => Target::Direct(input.to_string()),
+            Some(p) if p.is_bridge() => Target::Bridge(url.into(), p),
+            _ => Target::Direct(url.into()),
         },
         _ => Target::Search(input.to_string()),
+    }
+}
+
+/// The resolve cache key: search text ignores case, links keep it (YouTube ids are case-sensitive).
+fn cache_key(input: &str) -> String {
+    match classify(input) {
+        Target::Search(q) => q.to_lowercase(),
+        Target::Direct(url) | Target::Bridge(url, _) => url,
     }
 }
 
@@ -426,7 +437,7 @@ impl Resolver {
     }
 
     pub async fn resolve(&self, input: &str) -> Result<Track, String> {
-        let key = input.trim().to_lowercase();
+        let key = cache_key(input);
         if let Some(t) = self.cached(&key) {
             return Ok(t);
         }
@@ -700,7 +711,7 @@ impl Resolver {
         } else {
             tokio::process::Command::new(&self.ytdlp)
         };
-        cmd.args(&self.extra_args).args(YTDLP_ARGS).arg(target).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        cmd.args(spawn_args(&self.extra_args, target)).stdin(std::process::Stdio::null()).kill_on_drop(true);
 
         let output = tokio::time::timeout(YTDLP_TIMEOUT, cmd.output())
             .await
@@ -720,6 +731,12 @@ impl Resolver {
         }
         String::from_utf8(output.stdout).map_err(|_| "yt-dlp returned invalid text.".into())
     }
+}
+
+/// The command line of a spawned yt-dlp, without the program. `--` ends the options, so a target
+/// can never be read as one, whatever text it starts with.
+fn spawn_args<'a>(extra_args: &'a [String], target: &'a str) -> Vec<&'a str> {
+    extra_args.iter().map(String::as_str).chain(YTDLP_ARGS).chain(["--", target]).collect()
 }
 
 /// The WEB client version yt-dlp itself sends to InnerTube.
@@ -840,6 +857,62 @@ mod tests {
         // Not http(s): treated as search text.
         assert!(matches!(classify("ftp://example.com/song"), Target::Search(_)));
         assert!(matches!(classify("artist: song"), Target::Search(_)));
+    }
+
+    #[test]
+    fn links_reach_ytdlp_as_checked() {
+        // Python's URL parser reads the host after the last `@` and does not treat `\\` as a
+        // path separator, so the raw text would send yt-dlp to 127.0.0.1 while the bot checked
+        // example.com. yt-dlp must get the link exactly as the bot parsed it.
+        assert_eq!(
+            classify("http://example.com\\@127.0.0.1/"),
+            Target::Direct("http://example.com/@127.0.0.1/".into())
+        );
+        assert_eq!(classify(" HTTPS://Example.COM/a b "), Target::Direct("https://example.com/a%20b".into()));
+        assert_eq!(
+            classify("https://open.spotify.com\\track/abc"),
+            Target::Bridge("https://open.spotify.com/track/abc".into(), Provider::Spotify)
+        );
+    }
+
+    #[test]
+    fn cache_keys_keep_link_case() {
+        // YouTube ids and most link paths are case-sensitive; search text is not.
+        assert_ne!(cache_key("https://youtu.be/dQw4w9WgXcQ"), cache_key("https://youtu.be/dqw4w9wgxcq"));
+        assert_eq!(cache_key("https://YOUTU.BE/dQw4w9WgXcQ"), cache_key("https://youtu.be/dQw4w9WgXcQ"));
+        assert_eq!(cache_key(" Rick Astley never gonna "), cache_key("rick astley never gonna"));
+    }
+
+    #[test]
+    fn spawned_ytdlp_never_reads_the_target_as_an_option() {
+        let extra = vec!["--proxy".to_string(), "socks5://p".to_string()];
+        let args = spawn_args(&extra, "--exec=touch /tmp/pwned");
+        assert_eq!(&args[..2], ["--proxy", "socks5://p"]);
+        assert_eq!(&args[args.len() - 2..], ["--", "--exec=touch /tmp/pwned"]);
+        assert_eq!(args.iter().filter(|a| **a == "--").count(), 1);
+    }
+
+    #[test]
+    fn page_text_helpers_are_safe_on_non_ascii() {
+        let html = "<head><title>เพลง ★ - TIDAL</title><meta property=\"og:title\" content=\"ไม่มี &amp; ✨\"></head>";
+        assert_eq!(meta_content(html, "og:title").as_deref(), Some("ไม่มี & ✨"));
+        assert_eq!(title_tag(html).as_deref(), Some("เพลง ★ - TIDAL"));
+        assert_eq!(clean_tidal_title("เพลง ★ | TIDAL"), "เพลง ★");
+        assert_eq!(tidal_artist("ฟังเพลง by ศิลปิน on TIDAL").as_deref(), Some("ศิลปิน"));
+        assert_eq!(apple_artist("· ·"), None);
+        assert_eq!(meta_content("<meta property=\"og:title\" content=\"x", "og:title"), None);
+        assert_eq!(tag_attr("<meta property=", "property"), None);
+    }
+
+    #[test]
+    fn query_and_title_helpers() {
+        assert_eq!(strip_query("https://a/b?si=1#t"), "https://a/b");
+        assert_eq!(strip_query("https://a/b#t?x"), "https://a/b");
+        assert_eq!(join_title(" Song ", Some(" Artist ")), "Song Artist");
+        assert_eq!(join_title("Song", Some("")), "Song");
+        assert_eq!(join_title("Song", None), "Song");
+        assert!(!is_domain_or_sub("eviltidal.com", "tidal.com"));
+        assert!(is_domain_or_sub("a.b.tidal.com", "tidal.com"));
     }
 
     #[test]
