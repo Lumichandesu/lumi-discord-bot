@@ -5,7 +5,7 @@ Lumi is a self-hosted Discord music bot written in Rust with serenity and songbi
 
 ## Features
 
-- 15 commands, each available both as a `\` prefix command and as a slash command.
+- 18 commands, each available both as a `\` prefix command and as a slash command.
 - A now-playing message with buttons: pause or resume, skip, loop, shuffle, stop, queue and lyrics.
 - Queue controls: skip, loop (off, track, queue), shuffle, remove a track, clear, and seek to a time.
 - Lyrics from LRCLIB.
@@ -30,8 +30,11 @@ Lumi is a self-hosted Discord music bot written in Rust with serenity and songbi
 | `\lyrics [query]` | `\l` | Show lyrics for the current track or a search |
 | `\ping` | | Show latency, memory use and uptime |
 | `\help` | `\h` | List commands |
+| `\stats [me]` | | Server listening stats, or your own with `me`; `/stats user:` shows another member's |
+| `\mystats` | | Your listening stats in this server |
+| `\top` | `\leaderboard` | The server's 10 most played songs |
 
-The slash commands have the same names, for example `/play query:...` and `/seek time:1:45`.
+The slash commands have the same names, for example `/play query:...` and `/seek position:1:45`. Play history for the stats commands is kept in `data/stats.sqlite`.
 
 ## Setup
 
@@ -45,9 +48,9 @@ The slash commands have the same names, for example `/play query:...` and `/seek
    | `DISCORD_CLIENT_ID` | for `--deploy` | Application ID |
    | `DISCORD_GUILD_ID` | no | With `--deploy`, register commands in this server only (updates instantly) instead of globally |
    | `YTDLP_PATH` | no | Path to the yt-dlp program; otherwise `~/bin/yt-dlp`, then `yt-dlp` on `PATH` |
-| `YTDLP_EXTRA_ARGS` | no | Extra yt-dlp arguments, split on spaces. The old TypeScript bot used `--extractor-args youtube:player_client=android`; set that if `--selftest` fails on your server with a sign-in or bot-check error |
-| `YTDLP_WORKER` | no | Set to `0` to spawn yt-dlp for every lookup instead of keeping the warm yt-dlp worker (see Notes) |
-| `FFMPEG_PATH` | no | Path to the ffmpeg program used for live streams and HLS; otherwise `ffmpeg` on `PATH` |
+   | `YTDLP_EXTRA_ARGS` | no | Extra yt-dlp arguments, split on spaces. The old TypeScript bot used `--extractor-args youtube:player_client=android`; set that if `--selftest` fails on your server with a sign-in or bot-check error |
+   | `YTDLP_WORKER` | no | Set to `0` to spawn yt-dlp for every lookup instead of keeping the warm yt-dlp worker (see Notes) |
+   | `FFMPEG_PATH` | no | Path to the ffmpeg program used for live streams and HLS; otherwise `ffmpeg` on `PATH` |
    | `RUST_LOG` | no | Log filter, default `lumi_discord_bot=info,serenity=warn,songbird=warn` |
 
 4. Build and run:
@@ -70,7 +73,7 @@ The slash commands have the same names, for example `/play query:...` and `/seek
 
 ```bash
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 Unit tests cover the queue, shuffle, loop modes, seek time parsing, link classification and the parsing of yt-dlp and web page metadata.
