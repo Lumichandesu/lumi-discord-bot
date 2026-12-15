@@ -522,4 +522,41 @@ w.out.flush()
         let Ok(out) = out else { return eprintln!("python3 not found; skipped") };
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok", "{}", String::from_utf8_lossy(&out.stderr));
     }
+
+    /// A YoutubeDL the worker replaces or drops after an error is freed at once, even though it
+    /// sits in a reference cycle. Skipped without python3.
+    #[test]
+    fn worker_frees_replaced_youtubedl() {
+        let dir = std::env::temp_dir().join(format!("lumi-worker-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ytdlp_worker.py"), SCRIPT).unwrap();
+        let driver = r#"
+import sys, weakref
+sys.path.insert(0, sys.argv[1])
+import ytdlp_worker as w
+class Ydl:
+    closed = 0
+    def __init__(self): self.me = self  # a cycle, as a real YoutubeDL has
+    def close(self): Ydl.closed += 1
+made = []
+get, drop = w.per_thread(lambda: made.append(Ydl()) or made.pop(), 3)
+first = get()
+assert get() is first and get() is first
+ref = weakref.ref(first)
+del first
+second = get()
+assert ref() is None and Ydl.closed == 1, 'replaced after 3 uses and freed'
+ref = weakref.ref(second)
+del second
+drop()
+third = get()
+assert ref() is None and third is not None, 'dropped one freed too'
+w.out.write(b'ok')  # the script points print() at stderr
+w.out.flush()
+"#;
+        let out = std::process::Command::new("python3").arg("-I").arg("-c").arg(driver).arg(&dir).output();
+        let _ = std::fs::remove_dir_all(&dir);
+        let Ok(out) = out else { return eprintln!("python3 not found; skipped") };
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok", "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }

@@ -11,6 +11,7 @@ of once per song. Protocol: one JSON object per line on stdin, one per line on s
 The process exits when stdin closes. Requests run on two threads, each with its own YoutubeDL.
 """
 
+import gc
 import json
 import os
 import shutil
@@ -153,6 +154,32 @@ def ydl_class(yt_dlp):
     return Ydl
 
 
+def per_thread(make, reuse):
+    """A getter of this thread's YoutubeDL, replaced after `reuse` uses, and a way to drop it."""
+    local = threading.local()
+
+    def get():
+        d = getattr(local, 'ydl', None)
+        if d is None or local.uses >= reuse:
+            if d is not None and hasattr(d, 'close'):
+                d.close()
+            if hasattr(local, 'uses'):
+                # The YoutubeDL let go here (or after an error) is held in reference cycles that
+                # only a full collection frees, which Python runs rarely; until then it keeps its
+                # memory, and the worker grew by about 50 MB over 3000 lookups.
+                d = local.ydl = None
+                gc.collect()
+            d = local.ydl = make()
+            local.uses = 0
+        local.uses += 1
+        return d
+
+    def drop():
+        local.ydl = None
+
+    return get, drop
+
+
 def slim(info):
     d = {k: info[k] for k in KEEP if info.get(k) is not None}
     entries = info.get('entries')
@@ -177,17 +204,7 @@ def main():
     opts['quiet'] = True
     opts['noprogress'] = True
     Ydl = ydl_class(yt_dlp)
-    local = threading.local()
-
-    def ydl():
-        d = getattr(local, 'ydl', None)
-        if d is None or local.uses >= REUSE:
-            if d is not None and hasattr(d, 'close'):
-                d.close()
-            d = local.ydl = Ydl(dict(opts))
-            local.uses = 0
-        local.uses += 1
-        return d
+    ydl, drop = per_thread(lambda: Ydl(dict(opts)), REUSE)
 
     def handle(req):
         rid = req.get('id')
@@ -195,7 +212,7 @@ def main():
             info = ydl().extract_info(req['target'], download=False)
             send({'id': rid, 'ok': True, 'data': slim(info or {})})
         except BaseException as e:
-            local.ydl = None
+            drop()
             send({'id': rid, 'ok': False, 'error': error_line(e)})
 
     def warm():
