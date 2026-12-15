@@ -1,5 +1,7 @@
 //! Lumi: a self-hosted Discord music bot (serenity + songbird + yt-dlp).
 
+#[cfg(test)]
+mod bench;
 mod commands;
 mod embed;
 mod lyrics;

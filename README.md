@@ -78,6 +78,12 @@ cargo clippy --all-targets -- -D warnings
 
 Unit tests cover the queue, shuffle, loop modes, seek time parsing, link classification and the parsing of yt-dlp and web page metadata.
 
+Timing loops for the parts that run without Discord (link classification, yt-dlp output parsing, the stats queries on a 200,000-play database, memory after a burst of lookups) are ignored tests. Run them with a release build, one at a time:
+
+```bash
+cargo test --release bench_ -- --ignored --nocapture --test-threads=1
+```
+
 ## Notes
 
 - Audio for Spotify, Apple Music and TIDAL links comes from YouTube, so the result can differ from the original track.

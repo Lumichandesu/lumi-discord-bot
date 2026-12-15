@@ -215,6 +215,12 @@ pub fn parse_ytdlp_json(raw: &str, fallback_url: &str) -> Result<Track, String> 
     track_from_json(parsed, fallback_url)
 }
 
+/// The track in the warm worker's answer.
+pub fn track_from_worker(value: serde_json::Value, fallback_url: &str) -> Result<Track, String> {
+    let parsed: YtDlpJson = serde_json::from_value(value).map_err(|e| format!("Could not read yt-dlp output: {e}"))?;
+    track_from_json(parsed, fallback_url)
+}
+
 fn track_from_json(parsed: YtDlpJson, fallback_url: &str) -> Result<Track, String> {
     let entry = match parsed.entries {
         Some(mut entries) if !entries.is_empty() => entries.swap_remove(0),
@@ -590,11 +596,7 @@ impl Resolver {
             Err(_) => return self.extract_spawned(target).await,
         };
         match answer {
-            Ok(value) => {
-                let parsed: YtDlpJson =
-                    serde_json::from_value(value).map_err(|e| format!("Could not read yt-dlp output: {e}"))?;
-                track_from_json(parsed, target)
-            }
+            Ok(value) => track_from_worker(value, target),
             Err(line) => {
                 tracing::warn!("yt-dlp failed for {target}: {line}");
                 Err(line.trim().trim_start_matches("ERROR: ").to_string())
