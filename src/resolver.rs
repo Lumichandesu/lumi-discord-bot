@@ -893,6 +893,29 @@ mod tests {
     }
 
     #[test]
+    fn page_text_helpers_are_safe_on_non_ascii() {
+        let html = "<head><title>เพลง ★ - TIDAL</title><meta property=\"og:title\" content=\"ไม่มี &amp; ✨\"></head>";
+        assert_eq!(meta_content(html, "og:title").as_deref(), Some("ไม่มี & ✨"));
+        assert_eq!(title_tag(html).as_deref(), Some("เพลง ★ - TIDAL"));
+        assert_eq!(clean_tidal_title("เพลง ★ | TIDAL"), "เพลง ★");
+        assert_eq!(tidal_artist("ฟังเพลง by ศิลปิน on TIDAL").as_deref(), Some("ศิลปิน"));
+        assert_eq!(apple_artist("· ·"), None);
+        assert_eq!(meta_content("<meta property=\"og:title\" content=\"x", "og:title"), None);
+        assert_eq!(tag_attr("<meta property=", "property"), None);
+    }
+
+    #[test]
+    fn query_and_title_helpers() {
+        assert_eq!(strip_query("https://a/b?si=1#t"), "https://a/b");
+        assert_eq!(strip_query("https://a/b#t?x"), "https://a/b");
+        assert_eq!(join_title(" Song ", Some(" Artist ")), "Song Artist");
+        assert_eq!(join_title("Song", Some("")), "Song");
+        assert_eq!(join_title("Song", None), "Song");
+        assert!(!is_domain_or_sub("eviltidal.com", "tidal.com"));
+        assert!(is_domain_or_sub("a.b.tidal.com", "tidal.com"));
+    }
+
+    #[test]
     fn internal_addresses_are_blocked() {
         for ip in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1"] {
             assert!(is_internal_ip(ip.parse().unwrap()), "{ip}");
