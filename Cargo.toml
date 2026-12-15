@@ -1,6 +1,6 @@
 [package]
 name = "lumi-discord-bot"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 license = "MIT"
 description = "Self-hosted Discord music bot written in Rust with serenity, songbird and yt-dlp"
