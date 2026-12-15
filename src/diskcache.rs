@@ -9,6 +9,7 @@
 //! Every call runs on tokio's blocking pool, never on the async workers.
 
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,11 @@ pub const READ_WAIT: Duration = Duration::from_millis(250);
 const CHECK_EVERY: u32 = 64;
 /// When the file is over the cap, entries are dropped until it is under this share of it.
 const TRIM_TO: f64 = 0.9;
+/// Hits are noted in memory and written with the next save, or every minute: a hit is then a
+/// pure read, which a busy or slow disk answers sooner than a read and a write.
+pub const TOUCH_FLUSH_EVERY: Duration = Duration::from_secs(60);
+/// Notes kept before they are written anyway.
+const TOUCH_MAX: usize = 4096;
 /// Most entries dropped in one statement, so one trim never holds the file for long.
 const TRIM_BATCH: i64 = 5000;
 
@@ -79,6 +85,8 @@ pub struct DiskCache {
     max_bytes: u64,
     writes: AtomicU32,
     warned: AtomicBool,
+    /// Entries read since the last write, with when; written later by `flush_touches`.
+    touched: Mutex<HashMap<String, i64>>,
 }
 
 fn now_secs() -> i64 {
@@ -108,7 +116,7 @@ impl DiskCache {
         )
         .and_then(|()| conn.execute_batch(SCHEMA))
         .map_err(|e| format!("could not prepare {}: {e}", path.display()))?;
-        let cache = Self { conn: Arc::new(Mutex::new(conn)), max_bytes, writes: AtomicU32::new(0), warned: AtomicBool::new(false) };
+        let cache = Self { conn: Arc::new(Mutex::new(conn)), max_bytes, writes: AtomicU32::new(0), warned: AtomicBool::new(false), touched: Mutex::new(HashMap::new()) };
         {
             let conn = cache.lock();
             let _ = conn.execute("DELETE FROM lookups WHERE saved_at < ?1", params![now_secs() - MAX_AGE.as_secs() as i64]);
@@ -137,6 +145,8 @@ impl DiskCache {
 
     /// Drops the entries used longest ago until the file is under the cap, then hands the space back.
     fn trim(&self, conn: &Connection) {
+        // Recent hits count before choosing what to drop.
+        self.flush_touches(conn);
         let target = (self.max_bytes as f64 * TRIM_TO) as u64;
         let mut dropped = 0;
         loop {
@@ -214,14 +224,46 @@ impl DiskCache {
             let _ = conn.execute("DELETE FROM lookups WHERE key = ?1", params![key]);
             return None;
         }
-        if let Err(e) = conn.execute("UPDATE lookups SET used_at = ?2 WHERE key = ?1", params![key, now]) {
-            self.failed("mark an entry used", &e);
+        drop(conn);
+        let full = {
+            let mut touched = self.touched.lock().unwrap_or_else(|e| e.into_inner());
+            touched.insert(key.to_string(), now);
+            touched.len() >= TOUCH_MAX
+        };
+        if full {
+            self.flush_touches_blocking();
         }
         Some(Hit { track, age: Duration::from_secs(age as u64) })
     }
 
+    /// Writes the hits noted since the last write, in one transaction.
+    fn flush_touches(&self, conn: &Connection) {
+        let touched = std::mem::take(&mut *self.touched.lock().unwrap_or_else(|e| e.into_inner()));
+        if touched.is_empty() {
+            return;
+        }
+        let result = (|| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare_cached("UPDATE lookups SET used_at = max(used_at, ?2) WHERE key = ?1")?;
+                for (key, at) in &touched {
+                    stmt.execute(params![key, at])?;
+                }
+            }
+            tx.commit()
+        })();
+        if let Err(e) = result {
+            self.failed("mark entries used", &e);
+        }
+    }
+
+    pub fn flush_touches_blocking(&self) {
+        self.flush_touches(&self.lock());
+    }
+
     pub fn put_blocking(&self, key: &str, track: &Track) {
         let conn = self.lock();
+        self.flush_touches(&conn);
         let now = now_secs();
         let headers = serde_json::to_string(&track.http_headers).unwrap_or_else(|_| "[]".into());
         let result = conn
@@ -316,6 +358,21 @@ pub(crate) mod tests {
         assert_eq!(hit.track.platform, "SOUNDCLOUD");
         assert!(hit.age < Duration::from_secs(5));
         assert!(cache.get_blocking("something else").is_none());
+    }
+
+    #[test]
+    fn a_hit_writes_nothing_until_the_next_save_and_still_protects_the_entry() {
+        let path = temp_path("touch");
+        let cache = DiskCache::open(&path, 1 << 30).unwrap();
+        cache.put_blocking("a", &track(1));
+        cache.put_blocking("b", &track(2));
+        let used = |k: &str| cache.lock().query_row("SELECT used_at FROM lookups WHERE key = ?1", params![k], |r| r.get::<_, i64>(0)).unwrap();
+        cache.lock().execute("UPDATE lookups SET used_at = 100", []).unwrap();
+        assert!(cache.get_blocking("a").is_some());
+        assert_eq!(used("a"), 100, "a hit is a pure read");
+        cache.put_blocking("c", &track(3));
+        assert!(used("a") > 100, "the next save writes the hit");
+        assert_eq!(used("b"), 100);
     }
 
     #[test]
