@@ -406,6 +406,13 @@ impl Worker {
     }
 }
 
+/// The reader's and the resolver's work on one answer line, for the benchmarks.
+#[cfg(test)]
+pub fn bench_reply_to_track(line: &str) -> crate::resolver::Track {
+    let reply: Reply = serde_json::from_str(line).unwrap();
+    crate::resolver::track_from_worker(reply.data.unwrap(), "x").unwrap()
+}
+
 /// Lets a replaced process finish the requests it is running, then stops it (`kill_on_drop`).
 fn retire(proc: Option<Proc>) {
     let Some(proc) = proc else { return };
