@@ -1,6 +1,7 @@
 //! Listening history kept in SQLite (`data/stats.sqlite`), genre detection, and the stats embeds.
 //!
-//! The schema and queries match the TypeScript bot, so an existing database keeps working.
+//! The schema and queries match the TypeScript bot, so an existing database keeps working. The
+//! bot adds one index, `idx_guild_title`, which the old bot ignores.
 //! Every database call runs on tokio's blocking pool, never on the async workers.
 
 use std::collections::HashMap;
@@ -32,7 +33,25 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS idx_guild_user ON play_history(guild_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_guild_genre ON play_history(guild_id, genre);
   CREATE INDEX IF NOT EXISTS idx_guild_artist ON play_history(guild_id, artist);
+  CREATE INDEX IF NOT EXISTS idx_guild_title ON play_history(guild_id, title);
 ";
+// `idx_guild_title` serves the unique-track count and the song rankings from the index alone; without
+// it they read every row of the server. Per-user queries name `idx_guild_user`: without table
+// statistics SQLite would otherwise walk the whole server in genre, artist or title order to save
+// a small sort.
+
+const SERVER_TOTALS: &str =
+    "SELECT COUNT(*) AS total, COUNT(DISTINCT title) AS uniqueTracks FROM play_history WHERE guild_id = ?";
+const SERVER_TRACKS: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT 5";
+const LEADERBOARD: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT ?";
+const USER_GENRES: &str =
+    "SELECT genre, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? GROUP BY genre ORDER BY count DESC LIMIT 5";
+const USER_ARTISTS: &str =
+    "SELECT artist AS name, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? AND artist != 'Unknown Artist' GROUP BY artist ORDER BY count DESC LIMIT 5";
+const USER_TRACKS: &str =
+    "SELECT title AS name, COUNT(*) AS count FROM play_history INDEXED BY idx_guild_user WHERE guild_id = ? AND user_id = ? GROUP BY title ORDER BY count DESC LIMIT 5";
 
 /// The genre cache is emptied once it holds more than this many entries.
 const GENRE_CACHE_MAX: usize = 2000;
@@ -117,7 +136,7 @@ fn round_percent(count: i64, total: i64) -> i64 {
 
 pub fn server_summary(conn: &Connection, guild: &str) -> rusqlite::Result<ServerSummary> {
     let (total_plays, unique_tracks): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*) AS total, COUNT(DISTINCT title) AS uniqueTracks FROM play_history WHERE guild_id = ?",
+        SERVER_TOTALS,
         [guild],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -140,7 +159,7 @@ pub fn server_summary(conn: &Connection, guild: &str) -> rusqlite::Result<Server
         )?,
         top_tracks: items(
             conn,
-            "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT 5",
+            SERVER_TRACKS,
             [guild],
         )?,
         top_listeners: items(
@@ -164,18 +183,18 @@ pub fn user_summary(conn: &Connection, guild: &str, user: &str) -> rusqlite::Res
         total_plays,
         top_genres: genres(
             conn,
-            "SELECT genre, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? GROUP BY genre ORDER BY count DESC LIMIT 5",
+            USER_GENRES,
             [guild, user],
             total_plays,
         )?,
         top_artists: items(
             conn,
-            "SELECT artist AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? AND artist != 'Unknown Artist' GROUP BY artist ORDER BY count DESC LIMIT 5",
+            USER_ARTISTS,
             [guild, user],
         )?,
         top_tracks: items(
             conn,
-            "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? AND user_id = ? GROUP BY title ORDER BY count DESC LIMIT 5",
+            USER_TRACKS,
             [guild, user],
         )?,
     })
@@ -184,7 +203,7 @@ pub fn user_summary(conn: &Connection, guild: &str, user: &str) -> rusqlite::Res
 pub fn leaderboard(conn: &Connection, guild: &str, limit: i64) -> rusqlite::Result<Vec<ItemStat>> {
     items(
         conn,
-        "SELECT title AS name, COUNT(*) AS count FROM play_history WHERE guild_id = ? GROUP BY title ORDER BY count DESC LIMIT ?",
+        LEADERBOARD,
         params![guild, limit],
     )
 }
@@ -554,6 +573,29 @@ mod tests {
         assert_eq!(top[0], ItemStat { name: "Song 11".into(), count: 12 });
         assert_eq!(top[9], ItemStat { name: "Song 2".into(), count: 3 });
         assert!(leaderboard(&conn, "none", 10).unwrap().is_empty());
+    }
+
+    /// The plan SQLite picks for `sql`, one detail line per step.
+    fn plan(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn rankings_read_indexes_not_the_table() {
+        let conn = db();
+        // A database made by the old bot, which had no title index, gets one.
+        conn.execute_batch("DROP INDEX idx_guild_title").unwrap();
+        init(&conn).unwrap();
+        for (sql, args) in [(SERVER_TRACKS, vec!["g"]), (LEADERBOARD, vec!["g", "10"]), (SERVER_TOTALS, vec!["g"])] {
+            let p = plan(&conn, sql, rusqlite::params_from_iter(args));
+            assert!(p.contains("COVERING INDEX idx_guild_title (guild_id=?)"), "{p}");
+        }
+        for sql in [USER_GENRES, USER_ARTISTS, USER_TRACKS] {
+            let p = plan(&conn, sql, ["g", "u"]);
+            assert!(p.contains("idx_guild_user (guild_id=? AND user_id=?)"), "{p}");
+        }
     }
 
     /// A year of history in a busy server: 200,000 plays in 20 servers (half of them in one),
