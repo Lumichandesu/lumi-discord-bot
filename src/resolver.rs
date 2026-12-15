@@ -108,6 +108,14 @@ pub fn classify(input: &str) -> Target {
     }
 }
 
+/// The resolve cache key: search text ignores case, links keep it (YouTube ids are case-sensitive).
+fn cache_key(input: &str) -> String {
+    match classify(input) {
+        Target::Search(q) => q.to_lowercase(),
+        Target::Direct(url) | Target::Bridge(url, _) => url,
+    }
+}
+
 /// Addresses the bot must never fetch for a user: loopback, private, link-local (cloud metadata),
 /// carrier-grade NAT, unique-local, multicast and unspecified.
 pub fn is_internal_ip(ip: IpAddr) -> bool {
@@ -429,7 +437,7 @@ impl Resolver {
     }
 
     pub async fn resolve(&self, input: &str) -> Result<Track, String> {
-        let key = input.trim().to_lowercase();
+        let key = cache_key(input);
         if let Some(t) = self.cached(&key) {
             return Ok(t);
         }
@@ -859,6 +867,14 @@ mod tests {
             classify("https://open.spotify.com\\track/abc"),
             Target::Bridge("https://open.spotify.com/track/abc".into(), Provider::Spotify)
         );
+    }
+
+    #[test]
+    fn cache_keys_keep_link_case() {
+        // YouTube ids and most link paths are case-sensitive; search text is not.
+        assert_ne!(cache_key("https://youtu.be/dQw4w9WgXcQ"), cache_key("https://youtu.be/dqw4w9wgxcq"));
+        assert_eq!(cache_key("https://YOUTU.BE/dQw4w9WgXcQ"), cache_key("https://youtu.be/dQw4w9WgXcQ"));
+        assert_eq!(cache_key(" Rick Astley never gonna "), cache_key("rick astley never gonna"));
     }
 
     #[test]
