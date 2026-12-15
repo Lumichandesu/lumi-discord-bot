@@ -94,12 +94,15 @@ pub enum Target {
     Bridge(String, Provider),
 }
 
+/// Links are returned as the URL parser serialized them, never as typed: the host checks and
+/// yt-dlp must read the same host, and Python parses odd text such as `http://a.com\@b/`
+/// differently.
 pub fn classify(input: &str) -> Target {
     let input = input.trim();
     match Url::parse(input) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => match detect_provider(&url) {
-            Some(p) if p.is_bridge() => Target::Bridge(input.to_string(), p),
-            _ => Target::Direct(input.to_string()),
+            Some(p) if p.is_bridge() => Target::Bridge(url.into(), p),
+            _ => Target::Direct(url.into()),
         },
         _ => Target::Search(input.to_string()),
     }
@@ -840,6 +843,22 @@ mod tests {
         // Not http(s): treated as search text.
         assert!(matches!(classify("ftp://example.com/song"), Target::Search(_)));
         assert!(matches!(classify("artist: song"), Target::Search(_)));
+    }
+
+    #[test]
+    fn links_reach_ytdlp_as_checked() {
+        // Python's URL parser reads the host after the last `@` and does not treat `\\` as a
+        // path separator, so the raw text would send yt-dlp to 127.0.0.1 while the bot checked
+        // example.com. yt-dlp must get the link exactly as the bot parsed it.
+        assert_eq!(
+            classify("http://example.com\\@127.0.0.1/"),
+            Target::Direct("http://example.com/@127.0.0.1/".into())
+        );
+        assert_eq!(classify(" HTTPS://Example.COM/a b "), Target::Direct("https://example.com/a%20b".into()));
+        assert_eq!(
+            classify("https://open.spotify.com\\track/abc"),
+            Target::Bridge("https://open.spotify.com/track/abc".into(), Provider::Spotify)
+        );
     }
 
     #[test]
