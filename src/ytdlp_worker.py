@@ -118,6 +118,41 @@ def parse(yt_dlp, program, args, copy):
     return parsed[3]
 
 
+TABLES = ('render_formats_table', 'render_thumbnails_table', 'render_subtitles_table')
+
+
+def ydl_class(yt_dlp):
+    """YoutubeDL that skips rendering the text tables nothing reads.
+
+    Before each processing step yt-dlp renders the formats, thumbnails and subtitles tables for
+    --print templates, even when there are none; that was most of its local work per lookup.
+    With a --print or --print-to-file template for the step (from a config file), nothing is skipped.
+    """
+    class Ydl(yt_dlp.YoutubeDL):
+        _skip_tables = False
+
+        def _forceprint(self, key, *args, **kwargs):
+            printed = any(isinstance(self.params.get(p), dict) and self.params[p].get(key)
+                          for p in ('forceprint', 'print_to_file'))
+            self._skip_tables = not printed
+            try:
+                return super()._forceprint(key, *args, **kwargs)
+            finally:
+                self._skip_tables = False
+
+    def skippable(name):
+        real = getattr(yt_dlp.YoutubeDL, name)
+
+        def render(self, *args, **kwargs):
+            return None if self._skip_tables else real(self, *args, **kwargs)
+        return render
+
+    for name in TABLES:
+        if hasattr(yt_dlp.YoutubeDL, name):
+            setattr(Ydl, name, skippable(name))
+    return Ydl
+
+
 def slim(info):
     d = {k: info[k] for k in KEEP if info.get(k) is not None}
     entries = info.get('entries')
@@ -141,6 +176,7 @@ def main():
         return
     opts['quiet'] = True
     opts['noprogress'] = True
+    Ydl = ydl_class(yt_dlp)
     local = threading.local()
 
     def ydl():
@@ -148,7 +184,7 @@ def main():
         if d is None or local.uses >= REUSE:
             if d is not None and hasattr(d, 'close'):
                 d.close()
-            d = local.ydl = yt_dlp.YoutubeDL(dict(opts))
+            d = local.ydl = Ydl(dict(opts))
             local.uses = 0
         local.uses += 1
         return d
