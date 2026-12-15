@@ -440,6 +440,7 @@ fn field_value(s: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -553,6 +554,68 @@ mod tests {
         assert_eq!(top[0], ItemStat { name: "Song 11".into(), count: 12 });
         assert_eq!(top[9], ItemStat { name: "Song 2".into(), count: 3 });
         assert!(leaderboard(&conn, "none", 10).unwrap().is_empty());
+    }
+
+    /// A year of history in a busy server: 200,000 plays in 20 servers (half of them in one),
+    /// 3,000 songs, 600 artists, 80 listeners, in a database file with WAL as the bot opens it.
+    #[test]
+    #[ignore]
+    fn bench_stats_queries() {
+        use crate::bench::{p50, report};
+        let dir = std::env::temp_dir().join(format!("lumi-stats-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.sqlite");
+        let started = Instant::now();
+        {
+            let conn = Connection::open(&path).unwrap();
+            init(&conn).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let mut rng = fastrand::Rng::with_seed(7);
+            let genres = ["Pop", "Rock", "J-Pop", "K-Pop", "Hip-Hop", "Lo-Fi", "Jazz", "Other"];
+            for i in 0..200_000 {
+                let guild = if i % 2 == 0 { "1000".to_string() } else { format!("{}", 1001 + rng.usize(..19)) };
+                // Skewed like real listening: a few songs get most plays.
+                let song = (rng.f64().powi(3) * 3000.0) as usize;
+                let p = Play {
+                    guild_id: guild,
+                    user_id: format!("{}", 500_000_000_000_000_000u64 + rng.u64(..80)),
+                    title: format!("Song title number {song} (Official Video)"),
+                    artist: if song.is_multiple_of(10) { String::new() } else { format!("Artist {}", song % 600) },
+                    duration: 200,
+                };
+                insert(&conn, &p, genres[song % genres.len()]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        println!("filled in {:.1}s", started.elapsed().as_secs_f32());
+        let conn = Connection::open(&path).unwrap();
+        let started = Instant::now();
+        init(&conn).unwrap();
+        println!("init on the full database in {} ms", started.elapsed().as_millis());
+        let user = "500000000000000003";
+        report("server_summary (100k-play server)", p50(15, 1, || {
+            std::hint::black_box(server_summary(&conn, "1000").unwrap());
+        }));
+        report("server_summary (5k-play server)", p50(15, 3, || {
+            std::hint::black_box(server_summary(&conn, "1005").unwrap());
+        }));
+        report("user_summary", p50(15, 3, || {
+            std::hint::black_box(user_summary(&conn, "1000", user).unwrap());
+        }));
+        report("leaderboard (top 10)", p50(15, 3, || {
+            std::hint::black_box(leaderboard(&conn, "1000", 10).unwrap());
+        }));
+        let p = Play { guild_id: "1000".into(), user_id: user.into(), title: "New".into(), artist: "A".into(), duration: 1 };
+        report("insert (one play, own transaction)", p50(15, 20, || insert(&conn, &p, "Pop").unwrap()));
+        if std::env::var_os("KEEP_BENCH_DB").is_some() {
+            println!("kept {}", path.display());
+            return;
+        }
+        drop(conn);
+        let size: u64 = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+        println!("database files: {} KB", size / 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
