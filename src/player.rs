@@ -80,7 +80,8 @@ pub struct Bot {
     pub shard_manager: OnceLock<Arc<ShardManager>>,
     /// Discord REST client, used to announce tracks outside a command reply.
     pub discord: OnceLock<Arc<Http>>,
-    pub stats: Option<Arc<Stats>>,
+    /// Set once the history file has opened, which happens beside the Discord login.
+    pub stats: OnceLock<Arc<Stats>>,
     players: Mutex<HashMap<GuildId, GuildPlayer>>,
     /// One lock per guild so two play commands cannot join the same channel at once
     /// (songbird cancels an in-progress join when a second one starts).
@@ -130,7 +131,7 @@ impl Bot {
             started: Instant::now(),
             shard_manager: OnceLock::new(),
             discord: OnceLock::new(),
-            stats: stats.map(Arc::new),
+            stats: stats.map(Arc::new).map(OnceLock::from).unwrap_or_default(),
             players: Mutex::new(HashMap::new()),
             join_locks: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
@@ -350,7 +351,7 @@ impl Bot {
         if !matches!(start, Start::First | Start::Next) {
             return;
         }
-        if let Some(stats) = &self.stats {
+        if let Some(stats) = self.stats.get() {
             stats.record(Play {
                 guild_id: guild.to_string(),
                 user_id: track.requester.map_or_else(|| "system".into(), |u| u.to_string()),

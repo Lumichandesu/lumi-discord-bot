@@ -120,6 +120,39 @@ fn cache_key(input: &str) -> String {
 
 /// Addresses the bot must never fetch for a user: loopback, private, link-local (cloud metadata),
 /// carrier-grade NAT, unique-local, multicast and unspecified.
+/// How long a lookup waits for the disk alone. A disk that is awake answers well within this; a
+/// sleeping or busy one gets the online lookup started beside it, and whichever answers first wins.
+const DISK_HEDGE: Duration = Duration::from_millis(30);
+
+/// The disk's answer when it comes within `hedge`; otherwise the online lookup runs beside the
+/// disk read and the first usable answer wins. A disk miss waits for the online answer, and an
+/// online failure still takes a disk answer that comes later.
+async fn first_found<T, E, D, N>(disk: D, online: impl FnOnce() -> N, hedge: Duration) -> Result<T, E>
+where
+    D: std::future::Future<Output = Option<T>>,
+    N: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::pin!(disk);
+    match tokio::time::timeout(hedge, &mut disk).await {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => return online().await,
+        Err(_) => {}
+    }
+    let online = online();
+    tokio::pin!(online);
+    tokio::select! {
+        biased;
+        found = &mut disk => match found {
+            Some(found) => Ok(found),
+            None => online.await,
+        },
+        result = &mut online => match result {
+            Ok(found) => Ok(found),
+            Err(e) => disk.await.ok_or(e),
+        },
+    }
+}
+
 /// Opens the disk cache on a thread of its own, so a slow or sleeping disk does not hold up startup.
 fn open_disk_cache(slot: Arc<OnceLock<Arc<DiskCache>>>, path: std::path::PathBuf, max_bytes: u64) {
     let spawned = std::thread::Builder::new().name("search-cache".into()).spawn(move || {
@@ -134,7 +167,13 @@ fn open_disk_cache(slot: Arc<OnceLock<Arc<DiskCache>>>, path: std::path::PathBuf
                     path.display(),
                     started.elapsed().as_millis()
                 );
-                let _ = slot.set(Arc::new(cache));
+                let cache = Arc::new(cache);
+                let _ = slot.set(cache.clone());
+                // This thread then writes the hits noted in memory once a minute.
+                loop {
+                    std::thread::sleep(diskcache::TOUCH_FLUSH_EVERY);
+                    cache.flush_touches_blocking();
+                }
             }
             Err(e) => tracing::warn!("search cache is off: {e}"),
         }
@@ -490,10 +529,14 @@ impl Resolver {
         if let Some(t) = self.cached(&key) {
             return Ok(t);
         }
-        if let Some(t) = self.disk_lookup(&key, input).await {
-            return Ok(t);
+        if self.disk.get().is_none() {
+            return self.resolve_online(key, input).await;
         }
+        first_found(self.disk_lookup(&key, input), || self.resolve_online(key.clone(), input), DISK_HEDGE).await
+    }
 
+    /// Searches or opens the link online, and keeps the result in memory and on disk.
+    async fn resolve_online(&self, key: String, input: &str) -> Result<Track, String> {
         let mut direct = false;
         let target = match classify(input) {
             Target::Search(q) => {
@@ -911,6 +954,47 @@ mod tests {
         assert!(track.resolved_at.elapsed() < Duration::from_secs(5));
         // Now also in memory.
         assert!(resolver.cached(&cache_key("yoasobi idol")).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_disk_does_not_hold_the_lookup_up() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slow_disk = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some("disk")
+        };
+        let started = tokio::time::Instant::now();
+        let online = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok::<_, String>("online")
+        };
+        assert_eq!(first_found(slow_disk, || online, DISK_HEDGE).await, Ok("online"));
+        assert_eq!(started.elapsed(), Duration::from_millis(430), "online starts after the hedge, not after the disk");
+
+        // A quick disk answer never starts the online lookup.
+        let asked = AtomicBool::new(false);
+        let quick = async { Some("disk") };
+        let r = first_found(quick, || async { asked.store(true, Ordering::SeqCst); Ok::<_, String>("online") }, DISK_HEDGE).await;
+        assert_eq!(r, Ok("disk"));
+        assert!(!asked.load(Ordering::SeqCst));
+
+        // A slow disk that answers before the online lookup still wins.
+        let slowish = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some("disk")
+        };
+        let slower = async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            Ok::<_, String>("online")
+        };
+        assert_eq!(first_found(slowish, || slower, DISK_HEDGE).await, Ok("disk"));
+
+        // An online failure takes a disk answer that comes later.
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Some("disk")
+        };
+        assert_eq!(first_found(late, || async { Err::<&str, _>("offline".to_string()) }, DISK_HEDGE).await, Ok("disk"));
     }
 
     #[test]
