@@ -29,7 +29,8 @@ pub const READ_WAIT: Duration = Duration::from_millis(250);
 const CHECK_EVERY: u32 = 64;
 /// When the file is over the cap, entries are dropped until it is under this share of it.
 const TRIM_TO: f64 = 0.9;
-const TRIM_BATCH: i64 = 500;
+/// Most entries dropped in one statement, so one trim never holds the file for long.
+const TRIM_BATCH: i64 = 5000;
 
 const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS lookups (
@@ -139,14 +140,18 @@ impl DiskCache {
         let target = (self.max_bytes as f64 * TRIM_TO) as u64;
         let mut dropped = 0;
         loop {
-            match Self::used_bytes(conn) {
-                Ok(used) if used > self.max_bytes || (dropped > 0 && used > target) => {}
+            let used = match Self::used_bytes(conn) {
+                Ok(used) if used > self.max_bytes || (dropped > 0 && used > target) => used,
                 Ok(_) => break,
                 Err(e) => return self.failed("measure the file", &e),
-            }
+            };
+            // Drop about the share of entries that is over the target, so a small cap is not emptied.
+            let rows: i64 = conn.query_row("SELECT count(*) FROM lookups", [], |r| r.get(0)).unwrap_or(TRIM_BATCH);
+            let share = (used - target) as f64 / used as f64;
+            let batch = ((rows as f64 * share).ceil() as i64).clamp(1, TRIM_BATCH);
             match conn.execute(
                 "DELETE FROM lookups WHERE key IN (SELECT key FROM lookups ORDER BY used_at LIMIT ?1)",
-                params![TRIM_BATCH],
+                params![batch],
             ) {
                 Ok(0) => break,
                 Ok(n) => dropped += n,
@@ -326,7 +331,7 @@ pub(crate) mod tests {
     #[test]
     fn stays_under_the_cap_and_keeps_recent_entries() {
         let path = temp_path("cap");
-        let cap = 1024 * 1024;
+        let cap = 512 * 1024;
         let cache = DiskCache::open(&path, cap).unwrap();
         for i in 0..3000 {
             cache.put_blocking(&format!("song {i}"), &track(i));
@@ -338,6 +343,7 @@ pub(crate) mod tests {
         cache.trim(&cache.lock());
         assert!(cache.used_bytes_blocking() <= cap, "{} > {cap}", cache.used_bytes_blocking());
         assert!(cache.len_blocking() < 3000);
+        assert!(cache.len_blocking() > 500, "a trim keeps most of what fits: {}", cache.len_blocking());
         assert!(cache.get_blocking("song 2999").is_some(), "the newest entry is kept");
         assert!(cache.get_blocking("song 5").is_some(), "a recently used entry is kept");
         assert!(cache.get_blocking("song 0").is_none(), "the entry used longest ago is dropped");
