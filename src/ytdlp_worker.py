@@ -11,6 +11,7 @@ of once per song. Protocol: one JSON object per line on stdin, one per line on s
 The process exits when stdin closes. Requests run on two threads, each with its own YoutubeDL.
 """
 
+import gc
 import json
 import os
 import shutil
@@ -118,6 +119,67 @@ def parse(yt_dlp, program, args, copy):
     return parsed[3]
 
 
+TABLES = ('render_formats_table', 'render_thumbnails_table', 'render_subtitles_table')
+
+
+def ydl_class(yt_dlp):
+    """YoutubeDL that skips rendering the text tables nothing reads.
+
+    Before each processing step yt-dlp renders the formats, thumbnails and subtitles tables for
+    --print templates, even when there are none; that was most of its local work per lookup.
+    With a --print or --print-to-file template for the step (from a config file), nothing is skipped.
+    """
+    class Ydl(yt_dlp.YoutubeDL):
+        _skip_tables = False
+
+        def _forceprint(self, key, *args, **kwargs):
+            printed = any(isinstance(self.params.get(p), dict) and self.params[p].get(key)
+                          for p in ('forceprint', 'print_to_file'))
+            self._skip_tables = not printed
+            try:
+                return super()._forceprint(key, *args, **kwargs)
+            finally:
+                self._skip_tables = False
+
+    def skippable(name):
+        real = getattr(yt_dlp.YoutubeDL, name)
+
+        def render(self, *args, **kwargs):
+            return None if self._skip_tables else real(self, *args, **kwargs)
+        return render
+
+    for name in TABLES:
+        if hasattr(yt_dlp.YoutubeDL, name):
+            setattr(Ydl, name, skippable(name))
+    return Ydl
+
+
+def per_thread(make, reuse):
+    """A getter of this thread's YoutubeDL, replaced after `reuse` uses, and a way to drop it."""
+    local = threading.local()
+
+    def get():
+        d = getattr(local, 'ydl', None)
+        if d is None or local.uses >= reuse:
+            if d is not None and hasattr(d, 'close'):
+                d.close()
+            if hasattr(local, 'uses'):
+                # The YoutubeDL let go here (or after an error) is held in reference cycles that
+                # only a full collection frees, which Python runs rarely; until then it keeps its
+                # memory, and the worker grew by about 50 MB over 3000 lookups.
+                d = local.ydl = None
+                gc.collect()
+            d = local.ydl = make()
+            local.uses = 0
+        local.uses += 1
+        return d
+
+    def drop():
+        local.ydl = None
+
+    return get, drop
+
+
 def slim(info):
     d = {k: info[k] for k in KEEP if info.get(k) is not None}
     entries = info.get('entries')
@@ -141,17 +203,8 @@ def main():
         return
     opts['quiet'] = True
     opts['noprogress'] = True
-    local = threading.local()
-
-    def ydl():
-        d = getattr(local, 'ydl', None)
-        if d is None or local.uses >= REUSE:
-            if d is not None and hasattr(d, 'close'):
-                d.close()
-            d = local.ydl = yt_dlp.YoutubeDL(dict(opts))
-            local.uses = 0
-        local.uses += 1
-        return d
+    Ydl = ydl_class(yt_dlp)
+    ydl, drop = per_thread(lambda: Ydl(dict(opts)), REUSE)
 
     def handle(req):
         rid = req.get('id')
@@ -159,7 +212,7 @@ def main():
             info = ydl().extract_info(req['target'], download=False)
             send({'id': rid, 'ok': True, 'data': slim(info or {})})
         except BaseException as e:
-            local.ydl = None
+            drop()
             send({'id': rid, 'ok': False, 'error': error_line(e)})
 
     def warm():
